@@ -101,6 +101,35 @@ def _check_status(h: highspy.Highs, stage: str) -> str | None:
 
 
 def solve(households: list[dict], target_rows: list[dict]) -> SolveResult:
+    """Formal calibration: minimise movement relative to the initial weights."""
+    return _solve(households, target_rows, None)
+
+
+def solve_reweighted(
+    households: list[dict],
+    target_rows: list[dict],
+    reference_weights: list[float],
+) -> SolveResult:
+    """Re-weight a subset towards the original targets.
+
+    Stage 2 measures household movement against ``reference_weights`` (the
+    formal weights of the full sample) instead of the initial weights, while
+    the legal factor bounds stay tied to each household's initial weight.
+    """
+    if len(reference_weights) != len(households):
+        raise ValueError("reference_weights must match households")
+    return _solve(
+        households,
+        target_rows,
+        np.asarray(reference_weights, dtype=float),
+    )
+
+
+def _solve(
+    households: list[dict],
+    target_rows: list[dict],
+    reference: np.ndarray | None,
+) -> SolveResult:
     n = len(households)
     init = np.array([h["init_weight"] for h in households], dtype=float)
     lower = LOWER_FACTOR * init
@@ -148,9 +177,11 @@ def solve(households: list[dict], target_rows: list[dict]) -> SolveResult:
     # ------------------------------------------------------------------
     # Stage 2: variables [w (n), v (n), d+ (m), d- (m)], min sum(v)
     # group equalities as stage 1 (slack columns start at 2n)
-    # movement: w - v <= init ;  -w - v <= -init
+    # movement: w - v <= ref ;  -w - v <= -ref
+    # (for formal calibration ref is the initial weight)
     # freeze:   sum(d+ + d-) <= opt_gap + GAP_TOLERANCE
     # ------------------------------------------------------------------
+    ref = init if reference is None else reference
     h2 = _new_highs()
     h2.addVars(
         2 * n + 2 * m,
@@ -168,11 +199,11 @@ def solve(households: list[dict], target_rows: list[dict]) -> SolveResult:
     for i in range(n):
         pair = np.array([i, n + i], dtype=np.int32)
         h2.addRow(
-            -highspy.kHighsInf, float(init[i]), 2, pair,
+            -highspy.kHighsInf, float(ref[i]), 2, pair,
             np.array([1.0, -1.0]),
         )
         h2.addRow(
-            -highspy.kHighsInf, float(-init[i]), 2, pair,
+            -highspy.kHighsInf, float(-ref[i]), 2, pair,
             np.array([-1.0, -1.0]),
         )
 

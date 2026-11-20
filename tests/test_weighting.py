@@ -4,7 +4,7 @@ import math
 
 import pytest
 
-from app.weighting import solve
+from app.weighting import solve, solve_reweighted
 
 
 def _res(households, targets):
@@ -79,3 +79,34 @@ def test_lower_factor_bound_clamps():
     # Closest feasible point to zero is the lower bound 0.5x initial.
     assert abs(res.weights[0] - 5.0) < 1e-6
     assert math.isfinite(res.gap)
+
+
+def test_reweighted_stage2_minimises_movement_from_reference():
+    # Targets are reachable in many ways; the closest point to the supplied
+    # reference should be chosen, not the closest to the initial weights.
+    households = [
+        {"household_id": "H1", "district": "D1", "size_band": "S1", "init_weight": 2.0},
+        {"household_id": "H2", "district": "D1", "size_band": "S1", "init_weight": 2.0},
+    ]
+    targets = [("district", "D1", 6.0), ("size_band", "S1", 6.0)]
+    # Any w1 + w2 = 6 is stage-1 optimal.  With reference [1, 5] the minimum
+    # movement solution is exactly [1, 5], although 1.0 lies below the
+    # initial 0.5x bound of 1.0 (allowed) and 5.0 exceeds 2x of 2.0 = 4.0
+    # (clamped by the bound, still the closest feasible point).
+    res = solve_reweighted(households, targets, [1.0, 5.0])
+    assert res.failure_reason is None
+    assert res.balanced is True
+    assert res.weights[0] == pytest.approx(2.0, abs=1e-6)
+    assert res.weights[1] == pytest.approx(4.0, abs=1e-6)
+
+
+def test_reweighted_reference_keeps_solution_when_already_feasible():
+    households = [
+        {"household_id": "H1", "district": "D1", "size_band": "S1", "init_weight": 1.0},
+        {"household_id": "H2", "district": "D1", "size_band": "S1", "init_weight": 1.0},
+    ]
+    targets = [("district", "D1", 3.0), ("size_band", "S1", 3.0)]
+    # Reference already hits the target and lies within 0.5x..2x init.
+    res = solve_reweighted(households, targets, [1.5, 1.5])
+    assert res.balanced is True
+    assert res.weights == pytest.approx([1.5, 1.5], abs=1e-6)

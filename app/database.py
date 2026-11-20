@@ -89,6 +89,57 @@ CREATE TABLE IF NOT EXISTS diff_results (
     PRIMARY KEY (job_id, dimension, group_name),
     FOREIGN KEY (job_id) REFERENCES weighting_jobs(id)
 );
+
+-- Leave-one-sampling-group-out analysis.  An accepted analysis is bound to
+-- the formal job (and therefore both table versions) it was submitted
+-- against, plus its own copy of the household trip records, so it finishes
+-- on that snapshot even if either source table is replaced meanwhile.
+CREATE TABLE IF NOT EXISTS analysis_jobs (
+    id                          INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_job_id               INTEGER NOT NULL,
+    respondent_version          INTEGER NOT NULL,
+    target_version              INTEGER NOT NULL,
+    sampling_group_count        INTEGER NOT NULL,
+    status                      TEXT NOT NULL
+                                CHECK (status IN ('running', 'completed',
+                                                  'failed')),
+    error_reason                TEXT,
+    full_weighted_total_trips   REAL,
+    full_weighted_transit_trips REAL,
+    full_transit_share          REAL,
+    full_share_estimable        INTEGER,
+    created_at                  TEXT NOT NULL,
+    finished_at                 TEXT,
+    FOREIGN KEY (source_job_id) REFERENCES weighting_jobs(id)
+);
+
+CREATE TABLE IF NOT EXISTS analysis_trips (
+    analysis_id   INTEGER NOT NULL,
+    household_id  TEXT NOT NULL,
+    sampling_group TEXT NOT NULL,
+    total_trips   INTEGER NOT NULL CHECK (total_trips >= 0),
+    transit_trips INTEGER NOT NULL
+                  CHECK (transit_trips >= 0 AND transit_trips <= total_trips),
+    PRIMARY KEY (analysis_id, household_id),
+    FOREIGN KEY (analysis_id) REFERENCES analysis_jobs(id)
+);
+
+CREATE TABLE IF NOT EXISTS analysis_cases (
+    analysis_id            INTEGER NOT NULL,
+    excluded_group         TEXT NOT NULL,
+    outcome                TEXT NOT NULL
+                           CHECK (outcome IN ('estimable', 'not_estimable')),
+    remaining_households   INTEGER NOT NULL,
+    is_balanced            INTEGER NOT NULL,
+    objective_difference_sum REAL NOT NULL,
+    weighted_total_trips   REAL,
+    weighted_transit_trips REAL,
+    transit_share          REAL,
+    change_pp              REAL,
+    differences_json       TEXT,
+    PRIMARY KEY (analysis_id, excluded_group),
+    FOREIGN KEY (analysis_id) REFERENCES analysis_jobs(id)
+);
 """
 
 

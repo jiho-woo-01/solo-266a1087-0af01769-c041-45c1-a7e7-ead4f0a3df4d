@@ -1,0 +1,13 @@
+household_id,sampling_group,total_trips,transit_trips
+H0001,G1,4,2
+H0002,G1,3,1
+H0003,G1,6,3
+H0004,G2,2,1
+H0005,G2,5,2
+H0006,G2,4,1
+H0007,G3,3,2
+H0008,G3,6,4
+H0009,G3,2,1
+H0010,G4,5,3
+H0011,G4,4,2
+H0012,G4,3,1

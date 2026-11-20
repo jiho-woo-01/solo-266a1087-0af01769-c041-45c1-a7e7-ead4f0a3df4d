@@ -41,3 +41,8 @@ class NoResultError(WeightingError):
 class JobRunningError(WeightingError):
     status_code = 409
     code = "weighting_in_progress"
+
+
+class AnalysisNotFoundError(WeightingError):
+    status_code = 404
+    code = "analysis_not_found"

@@ -7,9 +7,9 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from .errors import WeightingError
-from .io_utils import parse_respondent_csv, parse_target_csv
-from .models import RespondentBatch, TargetBatch
+from .errors import ValidationError, WeightingError
+from .io_utils import parse_respondent_csv, parse_target_csv, parse_trip_csv
+from .models import AnalysisBatch, RespondentBatch, TargetBatch
 from .service import WeightingService
 
 
@@ -115,6 +115,39 @@ def create_app(service: WeightingService | None = None) -> FastAPI:
     @app.get("/weighting/differences", tags=["结果领取"])
     async def group_differences():
         return app.state.service.get_differences()
+
+    # ------------------------------------------------------------------
+    # Leave-one-sampling-group-out analysis
+    # ------------------------------------------------------------------
+    @app.post("/analysis/jobs", tags=["删组分析"])
+    async def start_analysis(
+        batch: AnalysisBatch,
+        job_id: int | None = Query(default=None, ge=1),
+    ):
+        resolved = job_id if job_id is not None else batch.job_id
+        if resolved is None:
+            raise ValidationError(
+                "缺少作业号 job_id，请在查询参数或请求体中提供",
+                {"field": "job_id"},
+            )
+        records = [r.model_dump() for r in batch.records]
+        return app.state.service.start_analysis(resolved, records)
+
+    @app.post("/analysis/jobs/csv", tags=["删组分析"])
+    async def start_analysis_csv(
+        job_id: int = Query(..., ge=1), file: UploadFile = File(...)
+    ):
+        content = await file.read()
+        records = parse_trip_csv(content)
+        return app.state.service.start_analysis(job_id, records)
+
+    @app.get("/analysis/latest", tags=["删组分析"])
+    async def latest_analysis():
+        return app.state.service.get_latest_analysis()
+
+    @app.get("/analysis/{analysis_id}", tags=["删组分析"])
+    async def analysis_report(analysis_id: int):
+        return app.state.service.get_analysis(analysis_id)
 
     return app
 

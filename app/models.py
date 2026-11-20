@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field, StrictStr, field_validator
+import math
+
+from pydantic import (
+    BaseModel,
+    Field,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
 
 DIMENSIONS = ("district", "size_band")
 
@@ -72,3 +80,49 @@ class TargetIn(BaseModel):
 
 class TargetBatch(BaseModel):
     records: list[TargetIn] = Field(..., min_length=1)
+
+
+class TripRecordIn(BaseModel):
+    """Per-household trip record for the leave-one-group-out analysis."""
+
+    household_id: StrictStr
+    sampling_group: StrictStr
+    total_trips: int
+    transit_trips: int
+
+    model_config = {"extra": "ignore"}
+
+    @field_validator("household_id", "sampling_group")
+    @classmethod
+    def _non_blank(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("must not be blank")
+        return v
+
+    @field_validator("total_trips", "transit_trips", mode="before")
+    @classmethod
+    def _count(cls, v) -> int:
+        if isinstance(v, bool):
+            raise ValueError("must be a non-negative integer")
+        if isinstance(v, int):
+            value = v
+        elif isinstance(v, float) and math.isfinite(v) and v.is_integer():
+            value = int(v)
+        else:
+            raise ValueError("must be a non-negative integer")
+        if value < 0:
+            raise ValueError("must be a non-negative integer")
+        return value
+
+    @model_validator(mode="after")
+    def _transit_within_total(self):
+        if self.transit_trips > self.total_trips:
+            raise ValueError("transit_trips 不得超过 total_trips")
+        return self
+
+
+class AnalysisBatch(BaseModel):
+    # The job number may also be supplied as a query parameter.
+    job_id: int | None = Field(default=None, ge=1)
+    records: list[TripRecordIn] = Field(..., min_length=1)

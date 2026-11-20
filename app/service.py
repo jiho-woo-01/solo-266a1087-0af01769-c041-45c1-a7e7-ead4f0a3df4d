@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 
 from . import database, weighting
 from .errors import (
+    AnalysisNotFoundError,
     JobRunningError,
     MissingTableError,
     MissingTargetsError,
@@ -41,6 +42,19 @@ STATUS_LABELS = {
     "unbalanced": "无法配平",
     "failed": "计算失败",
 }
+
+ANALYSIS_STATUS_LABELS = {
+    "running": "分析计算中",
+    "completed": "分析已完成",
+    "failed": "分析失败",
+}
+
+MIN_SAMPLING_GROUPS = 2
+MAX_SAMPLING_GROUPS = 8
+# Group differences below this (in household units) count as balanced.
+BALANCE_EPS = 1e-4
+# Weights that differ by less than this are considered untouched.
+WEIGHT_MATCH_EPS = 1e-5
 
 
 def _utc_now() -> str:
@@ -61,6 +75,9 @@ class WeightingService:
         # One background thread at a time; a new replacement supersedes it.
         self._worker: threading.Thread | None = None
         self._worker_token: uuid.UUID | None = None
+        # Leave-one-group-out analyses run on their own worker thread; they
+        # never touch the formal weighting results.
+        self._analysis_worker: threading.Thread | None = None
 
     # ------------------------------------------------------------------
     # Snapshot reads
@@ -657,3 +674,553 @@ class WeightingService:
                 "respondents": r_meta,
                 "targets": t_meta,
             }
+
+    # ------------------------------------------------------------------
+    # Leave-one-sampling-group-out analysis
+    # ------------------------------------------------------------------
+    def start_analysis(self, job_id: int, records: list[dict]) -> dict:
+        """Validate a trip table and attach it to the supplied formal job.
+
+        The job must be the one currently serving results (current version
+        pair, already balanced); its weights are the "formal weights" used as
+        the reference for every drop-one re-weight.  The trip snapshot is
+        copied immediately, so the analysis keeps working on this snapshot
+        even if either source table is replaced while it runs.
+        """
+        self._validate_trips(records)
+        with self._lock, database.db_session(self._db_path) as conn:
+            r_ver = self._current_version(conn, "respondents")
+            t_ver = self._current_version(conn, "targets")
+            if r_ver is None or t_ver is None:
+                missing = [
+                    name
+                    for name, ver in (
+                        ("respondents", r_ver),
+                        ("targets", t_ver),
+                    )
+                    if ver is None
+                ]
+                raise MissingTableError(
+                    "缺少必需数据表，无法发起删组分析",
+                    {"missing_tables": missing},
+                )
+            job = self._latest_job(conn, r_ver, t_ver)
+            if job is None:
+                raise NotReadyError(
+                    "当前两表版本尚未发起正式配权，删组分析须以正式配权结果为基准",
+                    {
+                        "respondent_version": r_ver,
+                        "target_version": t_ver,
+                    },
+                )
+            if job["status"] == "running":
+                raise NotReadyError(
+                    "当前两表版本正式配权仍在计算中，请稍后再发起删组分析",
+                    {
+                        "job_id": job["id"],
+                        "respondent_version": r_ver,
+                        "target_version": t_ver,
+                    },
+                )
+            if job["status"] != "balanced":
+                raise NoResultError(
+                    "当前两表版本正式配权未能配平，"
+                    "无法以正式权重为基准计算出行分担率",
+                    {
+                        "job_id": job["id"],
+                        "objective_gap": job["objective_gap"],
+                        "respondent_version": r_ver,
+                        "target_version": t_ver,
+                    },
+                )
+            if job["id"] != job_id:
+                raise ValidationError(
+                    f"作业 {job_id} 不是当前供数的已配平作业，"
+                    f"当前作业号为 {job['id']}",
+                    {
+                        "job_id": job_id,
+                        "current_job_id": job["id"],
+                        "respondent_version": r_ver,
+                        "target_version": t_ver,
+                    },
+                )
+
+            roster = self._load_respondents(conn, r_ver)
+            formal = self._load_formal_weights(conn, job["id"])
+            self._check_trip_coverage(records, roster, formal)
+
+            groups = {rec["sampling_group"] for rec in records}
+            if not MIN_SAMPLING_GROUPS <= len(groups) <= MAX_SAMPLING_GROUPS:
+                raise ValidationError(
+                    f"抽样组数量须为 {MIN_SAMPLING_GROUPS}～"
+                    f"{MAX_SAMPLING_GROUPS} 个，实际为 {len(groups)} 个",
+                    {"sampling_group_count": len(groups)},
+                )
+
+            normalized = sorted(
+                (
+                    {
+                        "household_id": rec["household_id"],
+                        "sampling_group": rec["sampling_group"],
+                        "total_trips": rec["total_trips"],
+                        "transit_trips": rec["transit_trips"],
+                    }
+                    for rec in records
+                ),
+                key=lambda rec: rec["household_id"],
+            )
+
+            cur = conn.execute(
+                "INSERT INTO analysis_jobs"
+                "(source_job_id, respondent_version, target_version, "
+                " sampling_group_count, status, created_at) "
+                "VALUES (?, ?, ?, ?, 'running', ?)",
+                (job["id"], r_ver, t_ver, len(groups), _utc_now()),
+            )
+            analysis_id = cur.lastrowid
+            conn.executemany(
+                "INSERT INTO analysis_trips"
+                "(analysis_id, household_id, sampling_group, total_trips, "
+                " transit_trips) VALUES (?, ?, ?, ?, ?)",
+                [
+                    (
+                        analysis_id,
+                        rec["household_id"],
+                        rec["sampling_group"],
+                        rec["total_trips"],
+                        rec["transit_trips"],
+                    )
+                    for rec in normalized
+                ],
+            )
+            conn.commit()
+
+        thread = threading.Thread(
+            target=self._run_analysis,
+            args=(analysis_id,),
+            name=f"analysis-job-{analysis_id}",
+            daemon=True,
+        )
+        self._analysis_worker = thread
+        thread.start()
+        return {
+            "analysis_id": analysis_id,
+            "status": "running",
+            "status_label": ANALYSIS_STATUS_LABELS["running"],
+            "job_id": job["id"],
+            "respondent_version": r_ver,
+            "target_version": t_ver,
+            "sampling_group_count": len(groups),
+            "message": "删组分析已受理，正在计算",
+        }
+
+    @staticmethod
+    def _validate_trips(records: list[dict]) -> None:
+        if not isinstance(records, list) or not records:
+            raise ValidationError("逐户出行记录不能为空")
+        seen: set[str] = set()
+        for idx, rec in enumerate(records):
+            try:
+                hid = str(rec["household_id"]).strip()
+                group = str(rec["sampling_group"]).strip()
+                total = rec["total_trips"]
+                transit = rec["transit_trips"]
+            except (KeyError, TypeError) as exc:
+                raise ValidationError(
+                    f"第 {idx + 1} 行字段不完整: {exc}", {"index": idx}
+                )
+            if not hid or not group:
+                raise ValidationError(f"第 {idx + 1} 行存在空字段",
+                                      {"index": idx})
+            for name, value in (("total_trips", total),
+                                ("transit_trips", transit)):
+                if isinstance(value, bool) or not isinstance(value, int):
+                    if not (
+                        isinstance(value, float)
+                        and value.is_integer()
+                    ):
+                        raise ValidationError(
+                            f"第 {idx + 1} 行 {name} 必须为非负整数",
+                            {"index": idx, "field": name},
+                        )
+                if int(value) < 0:
+                    raise ValidationError(
+                        f"第 {idx + 1} 行 {name} 必须为非负整数",
+                        {"index": idx, "field": name},
+                    )
+            if int(transit) > int(total):
+                raise ValidationError(
+                    f"第 {idx + 1} 行公交次数不得超过总出行次数",
+                    {"index": idx, "household_id": hid},
+                )
+            if hid in seen:
+                raise ValidationError(
+                    f"户号重复: {hid}", {"household_id": hid}
+                )
+            seen.add(hid)
+
+    @staticmethod
+    def _check_trip_coverage(
+        records: list[dict],
+        roster: list[dict],
+        formal: dict[str, float],
+    ) -> None:
+        roster_ids = {hh["household_id"] for hh in roster}
+        provided_set = {rec["household_id"] for rec in records}
+        missing = sorted(roster_ids - provided_set)
+        unknown = sorted(provided_set - roster_ids)
+        if missing or unknown:
+            raise ValidationError(
+                "逐户出行记录必须当版名单每户一行，且不得出现名单之外的户号",
+                {
+                    "missing_households": missing[:50],
+                    "missing_count": len(missing),
+                    "unknown_households": unknown[:50],
+                    "unknown_count": len(unknown),
+                },
+            )
+        if set(formal) != roster_ids:
+            raise ValidationError("正式配权结果的户号与当前应答名单不一致")
+
+    def _load_formal_weights(
+        self, conn: sqlite3.Connection, job_id: int
+    ) -> dict[str, float]:
+        rows = conn.execute(
+            "SELECT household_id, weight FROM weight_results WHERE job_id = ?",
+            (job_id,),
+        ).fetchall()
+        return {r["household_id"]: float(r["weight"]) for r in rows}
+
+    def _run_analysis(self, analysis_id: int) -> None:
+        try:
+            with database.db_session(self._db_path) as conn:
+                analysis = conn.execute(
+                    "SELECT * FROM analysis_jobs WHERE id = ?",
+                    (analysis_id,),
+                ).fetchone()
+                if analysis is None:
+                    return
+                households = self._load_respondents(
+                    conn, analysis["respondent_version"]
+                )
+                target_rows = self._load_targets(
+                    conn, analysis["target_version"]
+                )
+                formal = self._load_formal_weights(
+                    conn, analysis["source_job_id"]
+                )
+                trips = {
+                    r["household_id"]: dict(r)
+                    for r in conn.execute(
+                        "SELECT household_id, sampling_group, total_trips, "
+                        "transit_trips FROM analysis_trips "
+                        "WHERE analysis_id = ?",
+                        (analysis_id,),
+                    ).fetchall()
+                }
+
+            report = self._compute_analysis(households, target_rows,
+                                            formal, trips)
+
+            with self._lock, database.db_session(self._db_path) as conn:
+                # The analysis may only be published once, and only while it
+                # is still the running acceptance.  On any failure nothing is
+                # written: the report is all-or-nothing.
+                updated = conn.execute(
+                    "UPDATE analysis_jobs SET status='completed', "
+                    "full_weighted_total_trips=?, "
+                    "full_weighted_transit_trips=?, full_transit_share=?, "
+                    "full_share_estimable=?, error_reason=NULL, "
+                    "finished_at=? WHERE id=? AND status='running'",
+                    (
+                        report["full_sample"]["weighted_total_trips"],
+                        report["full_sample"]["weighted_transit_trips"],
+                        report["full_sample"]["transit_share"],
+                        1 if report["full_sample"]["estimable"] else 0,
+                        _utc_now(),
+                        analysis_id,
+                    ),
+                ).rowcount
+                if updated != 1:
+                    conn.rollback()
+                    return
+                conn.executemany(
+                    "INSERT INTO analysis_cases"
+                    "(analysis_id, excluded_group, outcome, "
+                    " remaining_households, is_balanced, "
+                    " objective_difference_sum, "
+                    " weighted_total_trips, weighted_transit_trips, "
+                    " transit_share, change_pp, differences_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        (
+                            analysis_id,
+                            case["excluded_group"],
+                            case["outcome"],
+                            case["remaining_households"],
+                            1 if case["balanced"] else 0,
+                            case["objective_difference_sum"],
+                            case["weighted_total_trips"],
+                            case["weighted_transit_trips"],
+                            case["transit_share"],
+                            case["change_pp"],
+                            json.dumps(case["differences"], ensure_ascii=False),
+                        )
+                        for case in report["cases"]
+                    ],
+                )
+                conn.commit()
+        except Exception as exc:  # noqa: BLE001 - surfaced as failure_reason
+            with self._lock, database.db_session(self._db_path) as conn:
+                conn.execute(
+                    "UPDATE analysis_jobs SET status='failed', "
+                    "error_reason=?, finished_at=? "
+                    "WHERE id=? AND status='running'",
+                    (f"删组分析计算异常: {exc}", _utc_now(), analysis_id),
+                )
+                conn.commit()
+
+    def _compute_analysis(
+        self,
+        households: list[dict],
+        target_rows: list[dict],
+        formal: dict[str, float],
+        trips: dict[str, dict],
+    ) -> dict:
+        targets = [
+            (t["dimension"], t["group_name"], float(t["target_count"]))
+            for t in target_rows
+        ]
+
+        # Full-sample share uses the formal weights untouched.
+        full_total = 0.0
+        full_transit = 0.0
+        for hh in households:
+            hid = hh["household_id"]
+            weight = formal[hid]
+            trip = trips[hid]
+            full_total += weight * trip["total_trips"]
+            full_transit += weight * trip["transit_trips"]
+        full_share = None if full_total <= WEIGHT_MATCH_EPS else \
+            full_transit / full_total
+
+        groups = sorted({trip["sampling_group"] for trip in trips.values()})
+        cases: list[dict] = []
+        for excluded in groups:
+            kept = [
+                hh for hh in households
+                if trips[hh["household_id"]]["sampling_group"] != excluded
+            ]
+            total_kept = 0.0
+            transit_kept = 0.0
+            for hh in kept:
+                hid = hh["household_id"]
+                trip = trips[hid]
+                total_kept += formal[hid] * trip["total_trips"]
+                transit_kept += formal[hid] * trip["transit_trips"]
+
+            if not kept:
+                # Every target group is empty; its difference is -target and
+                # still counts towards the absolute-difference objective.
+                diffs = [
+                    {
+                        "dimension": dimension,
+                        "group_name": name,
+                        "target_count": target,
+                        "weighted_count": 0.0,
+                        "difference": -target,
+                    }
+                    for dimension, name, target in targets
+                ]
+                cases.append(
+                    self._case(
+                        excluded, kept, None, diffs, total_kept,
+                        transit_kept, full_share,
+                    )
+                )
+                continue
+
+            reference = [formal[hh["household_id"]] for hh in kept]
+            result = weighting.solve_reweighted(kept, targets, reference)
+            if result.failure_reason is not None:
+                raise RuntimeError(
+                    f"剔除抽样组 {excluded} 时求解失败: "
+                    f"{result.failure_reason}"
+                )
+
+            diffs = sorted(
+                (
+                    {
+                        "dimension": d["dimension"],
+                        "group_name": d["group_name"],
+                        "target_count": d["target_count"],
+                        "weighted_count": d["weighted_count"],
+                        "difference": d["difference"],
+                    }
+                    for d in result.group_diffs
+                ),
+                key=lambda d: (d["dimension"], d["group_name"]),
+            )
+            total_r = 0.0
+            transit_r = 0.0
+            for hh, weight in zip(kept, result.weights):
+                trip = trips[hh["household_id"]]
+                total_r += weight * trip["total_trips"]
+                transit_r += weight * trip["transit_trips"]
+            cases.append(
+                self._case(
+                    excluded, kept, result, diffs, total_r, transit_r,
+                    full_share,
+                )
+            )
+
+        return {
+            "full_sample": {
+                "weighted_total_trips": full_total,
+                "weighted_transit_trips": full_transit,
+                "transit_share": full_share,
+                "estimable": full_share is not None,
+            },
+            "cases": cases,
+        }
+
+    @staticmethod
+    def _case(
+        excluded: str,
+        kept: list[dict],
+        result,
+        diffs: list[dict],
+        total: float,
+        transit: float,
+        full_share: float | None,
+    ) -> dict:
+        balanced = bool(result is not None and result.balanced)
+        estimable = total > WEIGHT_MATCH_EPS
+        share = (transit / total) if estimable else None
+        if share is None or full_share is None:
+            change = None
+        else:
+            change = (share - full_share) * 100.0
+        return {
+            "excluded_group": excluded,
+            "remaining_households": len(kept),
+            "balanced": balanced,
+            "objective_difference_sum": sum(
+                abs(d["difference"]) for d in diffs
+            ),
+            "differences": diffs if not balanced else [],
+            "weighted_total_trips": total,
+            "weighted_transit_trips": transit,
+            "transit_share": share,
+            "change_pp": change,
+            "outcome": "estimable" if estimable else "not_estimable",
+        }
+
+    def get_analysis(self, analysis_id: int) -> dict:
+        with self._lock, database.db_session(self._db_path) as conn:
+            analysis = conn.execute(
+                "SELECT * FROM analysis_jobs WHERE id = ?",
+                (analysis_id,),
+            ).fetchone()
+            if analysis is None:
+                raise AnalysisNotFoundError(
+                    f"删组分析不存在: {analysis_id}",
+                    {"analysis_id": analysis_id},
+                )
+            if analysis["status"] == "running":
+                return {
+                    "analysis_id": analysis_id,
+                    "status": "running",
+                    "status_label": ANALYSIS_STATUS_LABELS["running"],
+                    "job_id": analysis["source_job_id"],
+                    "respondent_version": analysis["respondent_version"],
+                    "target_version": analysis["target_version"],
+                    "message": "删组分析计算中，请稍后查询",
+                }
+            if analysis["status"] == "failed":
+                return {
+                    "analysis_id": analysis_id,
+                    "status": "failed",
+                    "status_label": ANALYSIS_STATUS_LABELS["failed"],
+                    "job_id": analysis["source_job_id"],
+                    "respondent_version": analysis["respondent_version"],
+                    "target_version": analysis["target_version"],
+                    "error_reason": analysis["error_reason"],
+                    "message": f"删组分析失败: {analysis['error_reason']}；"
+                               "未生成部分报告",
+                }
+            return self._analysis_report(conn, analysis)
+
+    def get_latest_analysis(self) -> dict:
+        with self._lock, database.db_session(self._db_path) as conn:
+            row = conn.execute(
+                "SELECT id FROM analysis_jobs ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if row is None:
+                raise AnalysisNotFoundError("尚无删组分析", {})
+            analysis_id = row["id"]
+        return self.get_analysis(analysis_id)
+
+    def _analysis_report(self, conn: sqlite3.Connection, analysis) -> dict:
+        cases = []
+        for row in conn.execute(
+            "SELECT * FROM analysis_cases WHERE analysis_id = ? "
+            "ORDER BY excluded_group",
+            (analysis["id"],),
+        ).fetchall():
+            case = {
+                "excluded_group": row["excluded_group"],
+                "outcome": row["outcome"],
+                "remaining_households": row["remaining_households"],
+                "balanced": bool(row["is_balanced"]),
+                "estimable": row["outcome"] != "not_estimable",
+                "objective_difference_sum": row["objective_difference_sum"],
+                "weighted_total_trips": row["weighted_total_trips"],
+                "weighted_transit_trips": row["weighted_transit_trips"],
+                "transit_share": row["transit_share"],
+                "change_pp": row["change_pp"],
+                "differences": (
+                    [] if row["is_balanced"]
+                    else json.loads(row["differences_json"] or "[]")
+                ),
+            }
+            if row["outcome"] == "not_estimable":
+                case["note"] = "剔除后加权总出行次数为零，分担率不可估"
+            cases.append(case)
+
+        changes = [
+            case["change_pp"] for case in cases
+            if case["change_pp"] is not None
+        ]
+        return {
+            "analysis_id": analysis["id"],
+            "status": "completed",
+            "status_label": ANALYSIS_STATUS_LABELS["completed"],
+            "job_id": analysis["source_job_id"],
+            "respondent_version": analysis["respondent_version"],
+            "target_version": analysis["target_version"],
+            "sampling_group_count": analysis["sampling_group_count"],
+            "full_sample": {
+                "weighted_total_trips": analysis["full_weighted_total_trips"],
+                "weighted_transit_trips":
+                    analysis["full_weighted_transit_trips"],
+                "transit_share": analysis["full_transit_share"],
+                "estimable": bool(analysis["full_share_estimable"]),
+            },
+            "cases": cases,
+            "sensitivity": {
+                "estimable_cases": len(changes),
+                "max_abs_change_pp": max(abs(c) for c in changes)
+                if changes else None,
+                "most_influential_group": max(
+                    (
+                        (case["excluded_group"], case["change_pp"])
+                        for case in cases
+                        if case["change_pp"] is not None
+                    ),
+                    key=lambda item: abs(item[1]),
+                )[0] if changes else None,
+            },
+            "finished_at": analysis["finished_at"],
+        }
+
